@@ -454,7 +454,7 @@ async function cacheHighestQualityOpus(
       });
 
       let res: Response | null = null;
-      let activeProxy =
+      const activeProxy =
         "proxy" in data && typeof data.proxy === "string"
           ? data.proxy
           : store.player.proxy;
