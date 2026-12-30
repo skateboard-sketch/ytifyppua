@@ -415,114 +415,151 @@ async function cacheHighestQualityOpus(
     const getStreamData = await import("@modules/getStreamData").then(
       (m) => m.default,
     );
-    const data = await getStreamData(id);
+    const excludeOrigins: string[] = [];
 
-    if (
-      !data ||
-      !("adaptiveFormats" in data) ||
-      !Array.isArray(data.adaptiveFormats)
-    ) {
-      return false;
-    }
+    // Stream URLs can expire or a selected Invidious proxy can fail. Refresh
+    // stream metadata and try another origin instead of giving up after one fetch.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) streamCache.remove(id);
 
-    const audioStreams = data.adaptiveFormats.filter(
-      (s: { type?: string; url?: string }) =>
-        s.type?.startsWith("audio/") && s.url,
-    );
+      const data = await getStreamData(
+        id,
+        undefined,
+        excludeOrigins.length ? excludeOrigins : undefined,
+      );
 
-    if (audioStreams.length === 0) return false;
+      if (
+        !data ||
+        !("adaptiveFormats" in data) ||
+        !Array.isArray(data.adaptiveFormats)
+      ) {
+        if (attempt === 2) return false;
+        continue;
+      }
 
-    // 1. Prioritize itag 251 (Opus ~160kbps, YouTube's highest audio quality)
-    let bestStream = audioStreams.find((s: { url: string }) =>
-      s.url.includes("itag=251"),
-    );
+      const audioStreams = data.adaptiveFormats.filter(
+        (s: { type?: string; url?: string }) =>
+          s.type?.startsWith("audio/") && s.url,
+      );
+      if (audioStreams.length === 0) continue;
 
-    // 2. Fallback: highest bitrate Opus stream
-    if (!bestStream) {
-      const opusStreams = audioStreams
-        .filter((s: { type: string }) => s.type.includes("opus"))
-        .sort(
+      let bestStream = audioStreams.find((s: { url: string }) =>
+        s.url.includes("itag=251"),
+      );
+
+      if (!bestStream) {
+        const opusStreams = audioStreams
+          .filter((s: { type: string }) => s.type.includes("opus"))
+          .sort(
+            (a: { bitrate?: string }, b: { bitrate?: string }) =>
+              parseInt(b.bitrate || "0", 10) - parseInt(a.bitrate || "0", 10),
+          );
+        if (opusStreams.length > 0) bestStream = opusStreams[0];
+      }
+
+      if (!bestStream) {
+        bestStream = audioStreams.sort(
           (a: { bitrate?: string }, b: { bitrate?: string }) =>
             parseInt(b.bitrate || "0", 10) - parseInt(a.bitrate || "0", 10),
-        );
-      if (opusStreams.length > 0) bestStream = opusStreams[0];
-    }
-
-    // 3. Fallback: highest bitrate audio stream of any format
-    if (!bestStream) {
-      bestStream = audioStreams.sort(
-        (a: { bitrate?: string }, b: { bitrate?: string }) =>
-          parseInt(b.bitrate || "0", 10) - parseInt(a.bitrate || "0", 10),
-      )[0];
-    }
-
-    if (!bestStream?.url) return false;
-
-    // Pre-flight size guard: skip caching oversized items (podcasts, long mixes) before downloading.
-    if (exceedsMaxItemBytes(bestStream.clen)) {
-      console.log(
-        `[OPFS] Skipping ${id}: clen ${bestStream.clen} exceeds ${MAX_CACHE_ITEM_BYTES} bytes`,
-      );
-      return false;
-    }
-
-    const streamUrl = proxyHandler(bestStream.url, true);
-    const res = await fetch(streamUrl);
-    if (!res.ok || !res.body) return false;
-
-    if (exceedsMaxItemBytes(res.headers.get("content-length"))) {
-      void res.body.cancel();
-      console.log(
-        `[OPFS] Skipping ${id}: content-length exceeds ${MAX_CACHE_ITEM_BYTES} bytes`,
-      );
-      return false;
-    }
-
-    const dir = await getOpfsAudioDir();
-    if (!dir) return false;
-
-    // Stream with an enforced byte cap in case both clen and content-length were omitted.
-    const fileHandle = await dir.getFileHandle(`${id}.opus`, { create: true });
-    const writable = await fileHandle.createWritable();
-    let writtenBytes = 0;
-    let abortedForSize = false;
-    const reader = res.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        writtenBytes += value.byteLength;
-        if (writtenBytes > MAX_CACHE_ITEM_BYTES) {
-          abortedForSize = true;
-          await reader.cancel();
-          break;
-        }
-        await writable.write(value);
+        )[0];
       }
-      if (abortedForSize) {
-        await writable.abort();
-        await dir.removeEntry(`${id}.opus`).catch(() => {});
+
+      if (!bestStream?.url) continue;
+
+      if (exceedsMaxItemBytes(bestStream.clen)) {
         console.log(
-          `[OPFS] Aborted caching ${id}: exceeded ${MAX_CACHE_ITEM_BYTES} bytes`,
+          `[OPFS] Skipping ${id}: clen ${bestStream.clen} exceeds ${MAX_CACHE_ITEM_BYTES} bytes`,
         );
         return false;
       }
-      await writable.close();
-    } catch (streamErr) {
-      await writable.abort().catch(() => {});
-      await dir.removeEntry(`${id}.opus`).catch(() => {});
-      throw streamErr;
+
+      const activeProxy =
+        "proxy" in data && typeof data.proxy === "string"
+          ? data.proxy
+          : store.player.proxy;
+      const candidates = [
+        proxyHandler(bestStream.url, true),
+        bestStream.url,
+      ].filter((url, index, all) => Boolean(url) && all.indexOf(url) === index);
+
+      let res: Response | null = null;
+      for (const url of candidates) {
+        try {
+          const attemptResponse = await fetch(url);
+          if (attemptResponse.ok && attemptResponse.body) {
+            res = attemptResponse;
+            break;
+          }
+          await attemptResponse.body?.cancel().catch(() => {});
+        } catch {}
+      }
+
+      if (!res) {
+        if (activeProxy && !excludeOrigins.includes(activeProxy)) {
+          excludeOrigins.push(activeProxy);
+        } else if (attempt === 2) {
+          return false;
+        }
+        continue;
+      }
+
+      if (exceedsMaxItemBytes(res.headers.get("content-length"))) {
+        void res.body?.cancel();
+        console.log(
+          `[OPFS] Skipping ${id}: content-length exceeds ${MAX_CACHE_ITEM_BYTES} bytes`,
+        );
+        return false;
+      }
+
+      const dir = await getOpfsAudioDir();
+      if (!dir) {
+        void res.body?.cancel();
+        return false;
+      }
+
+      const fileHandle = await dir.getFileHandle(`${id}.opus`, {
+        create: true,
+      });
+      const writable = await fileHandle.createWritable();
+      let writtenBytes = 0;
+      let abortedForSize = false;
+      const reader = res.body!.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          writtenBytes += value.byteLength;
+          if (writtenBytes > MAX_CACHE_ITEM_BYTES) {
+            abortedForSize = true;
+            await reader.cancel();
+            break;
+          }
+          await writable.write(value);
+        }
+        if (abortedForSize) {
+          await writable.abort();
+          await dir.removeEntry(`${id}.opus`).catch(() => {});
+          console.log(
+            `[OPFS] Aborted caching ${id}: exceeded ${MAX_CACHE_ITEM_BYTES} bytes`,
+          );
+          return false;
+        }
+        await writable.close();
+      } catch (streamErr) {
+        await writable.abort().catch(() => {});
+        await dir.removeEntry(`${id}.opus`).catch(() => {});
+        throw streamErr;
+      }
+
+      touchCachedTrack(id);
+      await cacheTrackThumbnail(id, music).catch(() => {});
+      console.log(
+        `[OPFS] Successfully cached highest quality audio and thumbnail for: ${id}`,
+      );
+      return true;
     }
 
-    touchCachedTrack(id);
-
-    // Cache thumbnail alongside the opus audio track
-    await cacheTrackThumbnail(id, music).catch(() => {});
-
-    console.log(
-      `[OPFS] Successfully cached highest quality Opus and thumbnail for: ${id}`,
-    );
-    return true;
+    return false;
   } catch (err) {
     console.warn(`[OPFS] Failed to cache track ${id}:`, err);
     return false;
@@ -530,7 +567,6 @@ async function cacheHighestQualityOpus(
     inFlight.delete(id);
   }
 }
-
 /**
  * Caches a batch of tracks in descending priority, then trims the cache to the
  * configured ceiling. Returns the track IDs that eviction removed.
