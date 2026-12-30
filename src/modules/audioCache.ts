@@ -577,8 +577,18 @@ export async function cacheTracks(
 ): Promise<string[]> {
   if (store.config.cachingMode === "off") return [];
 
+  const failedIds: string[] = [];
   for (const id of ids) {
-    if (id) await cacheHighestQualityOpus(id, music);
+    if (!id) continue;
+    const cached = await cacheHighestQualityOpus(id, music);
+    if (!cached) failedIds.push(id);
+  }
+
+  // The Cached collection is the UI's source of truth. Do not leave failed
+  // downloads listed as offline-ready tracks.
+  if (failedIds.length) {
+    const failed = new Set(failedIds);
+    writeCachedIds(getCachedTrackIdsSync().filter((id) => !failed.has(id)));
   }
 
   return enforceCacheLimit();
