@@ -532,7 +532,26 @@ async function cacheHighestQualityOpus(
           );
           return false;
         }
+        // A 200 response can still deliver an empty body. Never mark a zero-byte
+        // response as cached: it will appear in Cached but fail offline playback.
+        if (writtenBytes === 0) {
+          await writable.abort().catch(() => {});
+          await dir.removeEntry(`${id}.opus`).catch(() => {});
+          if (activeProxy && !excludeOrigins.includes(activeProxy)) {
+            excludeOrigins.push(activeProxy);
+          }
+          continue;
+        }
+
         await writable.close();
+        const savedFile = await fileHandle.getFile();
+        if (savedFile.size === 0) {
+          await dir.removeEntry(`${id}.opus`).catch(() => {});
+          if (activeProxy && !excludeOrigins.includes(activeProxy)) {
+            excludeOrigins.push(activeProxy);
+          }
+          continue;
+        }
       } catch (streamErr) {
         await writable.abort().catch(() => {});
         await dir.removeEntry(`${id}.opus`).catch(() => {});
