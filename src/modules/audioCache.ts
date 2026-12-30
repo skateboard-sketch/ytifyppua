@@ -443,57 +443,45 @@ async function cacheHighestQualityOpus(
       );
       if (audioStreams.length === 0) continue;
 
-      let bestStream = audioStreams.find((s: { url: string }) =>
-        s.url.includes("itag=251"),
-      );
+      const rankedStreams = [...audioStreams].sort((a: { type: string; url: string; bitrate?: string }, b: { type: string; url: string; bitrate?: string }) => {
+        const score = (stream: { type: string; url: string }) => {
+          if (stream.url.includes("itag=251")) return 3;
+          if (stream.type.includes("opus")) return 2;
+          return 1;
+        };
+        return score(b) - score(a) ||
+          parseInt(b.bitrate || "0", 10) - parseInt(a.bitrate || "0", 10);
+      });
 
-      if (!bestStream) {
-        const opusStreams = audioStreams
-          .filter((s: { type: string }) => s.type.includes("opus"))
-          .sort(
-            (a: { bitrate?: string }, b: { bitrate?: string }) =>
-              parseInt(b.bitrate || "0", 10) - parseInt(a.bitrate || "0", 10),
-          );
-        if (opusStreams.length > 0) bestStream = opusStreams[0];
-      }
-
-      if (!bestStream) {
-        bestStream = audioStreams.sort(
-          (a: { bitrate?: string }, b: { bitrate?: string }) =>
-            parseInt(b.bitrate || "0", 10) - parseInt(a.bitrate || "0", 10),
-        )[0];
-      }
-
-      if (!bestStream?.url) continue;
-
-      if (exceedsMaxItemBytes(bestStream.clen)) {
-        console.log(
-          `[OPFS] Skipping ${id}: clen ${bestStream.clen} exceeds ${MAX_CACHE_ITEM_BYTES} bytes`,
-        );
-        return false;
-      }
-
-      const activeProxy =
+      let res: Response | null = null;
+      let activeProxy =
         "proxy" in data && typeof data.proxy === "string"
           ? data.proxy
           : store.player.proxy;
-      const candidates = [
-        proxyHandler(bestStream.url, true),
-        bestStream.url,
-      ].filter((url, index, all) => Boolean(url) && all.indexOf(url) === index);
 
-      let res: Response | null = null;
-      for (const url of candidates) {
-        try {
-          const attemptResponse = await fetch(url);
-          if (attemptResponse.ok && attemptResponse.body) {
-            res = attemptResponse;
-            break;
-          }
-          await attemptResponse.body?.cancel().catch(() => {});
-        } catch {}
+      // Try each available audio format, not only the preferred itag. Some
+      // instances return stale or inaccessible URLs for an otherwise valid track.
+      for (const stream of rankedStreams) {
+        if (!stream.url) continue;
+        if (exceedsMaxItemBytes(stream.clen)) continue;
+
+        const candidates = [
+          proxyHandler(stream.url, true),
+          stream.url,
+        ].filter((url, index, all) => Boolean(url) && all.indexOf(url) === index);
+
+        for (const url of candidates) {
+          try {
+            const attemptResponse = await fetch(url);
+            if (attemptResponse.ok && attemptResponse.body) {
+              res = attemptResponse;
+              break;
+            }
+            await attemptResponse.body?.cancel().catch(() => {});
+          } catch {}
+        }
+        if (res) break;
       }
-
       if (!res) {
         if (activeProxy && !excludeOrigins.includes(activeProxy)) {
           excludeOrigins.push(activeProxy);
